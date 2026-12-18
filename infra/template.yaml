@@ -1,0 +1,76 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+
+Description: PAWWARM - Community Animal Winter Protection Platform
+
+Globals:
+  Function:
+    Runtime: python3.11
+    Timeout: 10
+    MemorySize: 256
+
+Resources:
+
+  PawWarmApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: prod
+      CorsConfiguration:
+        AllowOrigins:
+          - http://localhost:5173
+        AllowHeaders:
+          - content-type
+          - authorization
+        AllowMethods:
+          - GET
+          - POST
+          - PUT
+          - PATCH
+          - DELETE
+          - OPTIONS
+        MaxAge: 600
+
+  PawWarmTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: pawwarm
+      BillingMode: PAY_PER_REQUEST
+
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+
+  AppApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ../backend/
+      Handler: src.handlers.app_api.handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref PawWarmTable
+
+      Events:
+        HealthCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PawWarmApi
+            Path: /health
+            Method: GET
+
+Outputs:
+
+  PawWarmApiUrl:
+    Description: PAWWARM API endpoint
+    Value: !Sub "https://${PawWarmApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+
+  PawWarmTableName:
+    Description: PAWWARM DynamoDB table
+    Value: !Ref PawWarmTable
