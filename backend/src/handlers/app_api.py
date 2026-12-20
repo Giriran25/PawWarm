@@ -75,8 +75,27 @@ def get_method(event):
 
 
 def get_path(event):
-    return event.get("rawPath", "/")
+    raw_path = event.get("rawPath", "/")
+    request_context = event.get("requestContext", {})
 
+    stage = (
+        request_context.get("stage")
+        if isinstance(request_context, dict)
+        else None
+    )
+
+    # Remove the API Gateway stage prefix when present.
+    # Example: /prod/tasks becomes /tasks.
+    if isinstance(stage, str) and stage and stage != "$default":
+        stage_prefix = f"/{stage}"
+
+        if raw_path == stage_prefix:
+            return "/"
+
+        if raw_path.startswith(stage_prefix + "/"):
+            raw_path = raw_path[len(stage_prefix):]
+
+    return raw_path.rstrip("/") or "/"
 
 def get_user_id(event):
     """
