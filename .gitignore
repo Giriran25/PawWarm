@@ -23,3 +23,14 @@ dist/
 # OS
 Thumbs.db
 .DS_Store
+
+PAWWARM_Member3.zip
+
+# Private keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+
+# External design reference source files
+frontend/design-references/*.html

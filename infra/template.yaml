@@ -1,26 +1,140 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Transform: AWS::Serverless-2016-10-31
 
-Description: PAWWARM - Community Animal Winter Protection Platform
+Description: PAWWARM API and data services - separate public routes from Cognito-protected community and task operations.
+
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@v3
+  com.aws.cloudformation.Context:
+    arch: HTTP API -> JWT-protected AppApiFunction + public PublicApiFunction; DynamoDB single-table data and private S3 evidence
+    must:
+      - Keep all routes JWT-protected except health and the documented public routes.
+      - Public responses expose approximate locations only; evidence objects remain private.
+    ref:
+      - at: docs/api.md
+        has: API routes, authorization classes, and Member 3 integration interface
+        scope: repository
+      - at: docs/database.md
+        has: DynamoDB keys, indexes, task retention, and access patterns
+        scope: repository
+      - at: docs/deployment-readiness.md
+        has: Local-only deployment prerequisites and AWS verification limits
+        scope: repository
+      - at: docs/member3-integration.md
+        has: Scheduled refresh cadence, UTC behavior, and rate-limit secret ownership
+        scope: repository
+      - at: docs/staging-deployment-guide.md
+        has: Beginner-safe staging deployment and local frontend configuration
+        scope: repository
+
+Parameters:
+  AmplifyFrontendOrigin:
+    Type: String
+    AllowedPattern: ^https://[A-Za-z0-9.-]+$
+    Description: Exact HTTPS origin for Amplify Hosting; required for deployment.
+
+  RateLimitSecretArn:
+    Type: String
+    NoEcho: true
+    Description: ARN of the Secrets Manager secret whose SecretString is the public-report rate-limit salt.
+
+  RefreshCities:
+    Type: CommaDelimitedList
+    Default: Bangalore
+    Description: Cities queried by the scheduled refresh; configure only cities with registered communities.
 
 Globals:
   Function:
     Runtime: python3.11
-    Timeout: 10
+    Timeout: 15
     MemorySize: 256
 
 Resources:
+
+  # =====================================================
+  # 1. COGNITO USER POOL
+  # =====================================================
+
+  PawWarmUserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UsernameAttributes:
+        - email
+
+      AutoVerifiedAttributes:
+        - email
+
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: false
+
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+
+  # Cognito Application Client
+
+  PawWarmUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      UserPoolId: !Ref PawWarmUserPool
+
+      GenerateSecret: false
+
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 30
+
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  # =====================================================
+  # 2. API GATEWAY
+  # =====================================================
 
   PawWarmApi:
     Type: AWS::Serverless::HttpApi
     Properties:
       StageName: prod
+      AccessLogSettings:
+        DestinationArn: !GetAtt PawWarmApiAccessLogGroup.Arn
+        Format: >-
+          {"requestId":"$context.requestId","requestTime":"$context.requestTime","method":"$context.http.method","routeKey":"$context.routeKey","status":"$context.status","responseLength":"$context.responseLength"}
+
+      DefinitionBody:
+        openapi: '3.0.1'
+        info:
+          title: PAWWARM API
+          version: '1.0'
+        paths: {}
+
       CorsConfiguration:
         AllowOrigins:
           - http://localhost:5173
+          - !Ref AmplifyFrontendOrigin
+
         AllowHeaders:
           - content-type
           - authorization
+
         AllowMethods:
           - GET
           - POST
@@ -28,49 +142,922 @@ Resources:
           - PATCH
           - DELETE
           - OPTIONS
+
         MaxAge: 600
+
+      RouteSettings:
+        "GET /public/communities":
+          ThrottlingBurstLimit: 20
+          ThrottlingRateLimit: 10
+        "GET /public/qr/{token}":
+          ThrottlingBurstLimit: 20
+          ThrottlingRateLimit: 10
+        "POST /public/qr/{token}/reports":
+          ThrottlingBurstLimit: 20
+          ThrottlingRateLimit: 10
+
+      # Cognito JWT Authorizer
+
+      Auth:
+        DefaultAuthorizer: PawWarmJwtAuthorizer
+
+        Authorizers:
+          PawWarmJwtAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+
+            JwtConfiguration:
+              issuer: !Sub
+                - "https://cognito-idp.${AWS::Region}.amazonaws.com/${PoolId}"
+                - PoolId: !Ref PawWarmUserPool
+
+              audience:
+                - !Ref PawWarmUserPoolClient
+
+  # =====================================================
+  # 3. DYNAMODB DATABASE
+  # =====================================================
 
   PawWarmTable:
     Type: AWS::DynamoDB::Table
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Keep community, shelter, observation, and task access in one table with purpose-built query indexes.
+        must:
+          - GSI3 must index only tasks assigned to a volunteer and be removed on release.
+          - Preserve existing task TTL and verify expiry in application logic.
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
     Properties:
-      TableName: pawwarm
       BillingMode: PAY_PER_REQUEST
 
       AttributeDefinitions:
         - AttributeName: PK
           AttributeType: S
+
         - AttributeName: SK
+          AttributeType: S
+
+        - AttributeName: GSI1PK
+          AttributeType: S
+
+        - AttributeName: GSI1SK
+          AttributeType: S
+
+        - AttributeName: GSI2PK
+          AttributeType: S
+
+        - AttributeName: GSI2SK
+          AttributeType: S
+
+        - AttributeName: GSI3PK
+          AttributeType: S
+
+        - AttributeName: GSI3SK
           AttributeType: S
 
       KeySchema:
         - AttributeName: PK
           KeyType: HASH
+
         - AttributeName: SK
           KeyType: RANGE
 
+      GlobalSecondaryIndexes:
+
+        # Community priority index
+
+        - IndexName: GSI1
+
+          KeySchema:
+            - AttributeName: GSI1PK
+              KeyType: HASH
+
+            - AttributeName: GSI1SK
+              KeyType: RANGE
+
+          Projection:
+            ProjectionType: ALL
+
+        # Open tasks and pending observations
+
+        - IndexName: GSI2
+
+          KeySchema:
+            - AttributeName: GSI2PK
+              KeyType: HASH
+
+            - AttributeName: GSI2SK
+              KeyType: RANGE
+
+          Projection:
+            ProjectionType: ALL
+
+        # Volunteer-owned task history
+
+        - IndexName: GSI3
+
+          KeySchema:
+            - AttributeName: GSI3PK
+              KeyType: HASH
+
+            - AttributeName: GSI3SK
+              KeyType: RANGE
+
+          Projection:
+            ProjectionType: ALL
+
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # =====================================================
+  # 4. S3 PHOTO STORAGE
+  # =====================================================
+
+  PawWarmPhotosBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+
+    Properties:
+
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+      VersioningConfiguration:
+        Status: Enabled
+
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - "*"
+
+            AllowedMethods:
+              - POST
+
+            AllowedOrigins:
+              - http://localhost:5173
+              - !Ref AmplifyFrontendOrigin
+
+            ExposedHeaders:
+              - ETag
+
+            MaxAge: 3600
+
+  PawWarmPhotosBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PawWarmPhotosBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: s3:*
+            Resource:
+              - !GetAtt PawWarmPhotosBucket.Arn
+              - !Sub "${PawWarmPhotosBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  # =====================================================
+  # 5. BACKEND LAMBDA
+  # =====================================================
+
+  AppApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-app-api"
+      RetentionInDays: 14
+
+  PublicApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-public-api"
+      RetentionInDays: 14
+
+  AppApiExecutionRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Authorize protected application operations against PAWWARM's DynamoDB table and private evidence prefix.
+        must:
+          - Scope database access to community, shelter, QR, and task records.
+          - Keep S3 access limited to task evidence objects.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PawWarmAppApiRuntime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-app-api:*"
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - COMM#*
+                      - TASK#*
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - COMM#*
+                      - QR#*
+                      - TASK#*
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - TASK#*
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - QR#*
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - PK
+                      - SK
+                      - communityId
+                      - active
+                  StringEqualsIfExists:
+                    dynamodb:ReturnValues: NONE
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+                    dynamodb:Attributes: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - SHELTER#*
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - PK
+                      - SK
+                      - trust
+                      - status
+                      - reviewedBy
+                      - reviewedAt
+                      - reviewReason
+                      - GSI2PK
+                      - GSI2SK
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+                    dynamodb:Attributes: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - COMM#*
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - PK
+                      - SK
+                      - lastVerifiedAt
+                      - latestVerifiedObservationId
+                      - shelterCondition
+                      - beddingCondition
+                      - verifiedVulnerable
+                      - verifiedAnimalsPresent
+                      - verifiedApproxCount
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+                    dynamodb:Attributes: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:Query
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - COMM#*
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:Query
+                Resource: !Sub "${PawWarmTable.Arn}/index/GSI1"
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - CITY#*
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:Query
+                Resource: !Sub "${PawWarmTable.Arn}/index/GSI2"
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - OPENTASK#*
+                      - PENDOBS#*
+                      - COMMQR#*
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:Query
+                Resource: !Sub "${PawWarmTable.Arn}/index/GSI3"
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - VOLUNTEER#*
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub "${PawWarmPhotosBucket.Arn}/evidence/*"
+
+  PublicApiExecutionRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allow public QR/report routes to read community data and persist rate-limit counters and pending reports.
+        must:
+          - Limit reads to QR, community, and shelter keys.
+          - Limit writes to shelter and rate-limit partition keys.
+          - Allow secret retrieval only for the configured rate-limit salt.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PawWarmPublicApiRuntime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-public-api:*"
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - QR#*
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - PK
+                      - SK
+                      - communityId
+                      - shelterId
+                      - active
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+                    dynamodb:Attributes: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - COMM#*
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - PK
+                      - SK
+                      - communityId
+                      - name
+                      - city
+                      - publicLatitude
+                      - publicLongitude
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+                    dynamodb:Attributes: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - COMM#*
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - PK
+                      - SK
+                      - shelterId
+                      - type
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+                    dynamodb:Attributes: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - SHELTER#*
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - PK
+                      - SK
+                      - communityId
+                      - shelterId
+                      - observationId
+                      - trust
+                      - status
+                      - source
+                      - shelterCondition
+                      - beddingCondition
+                      - animalsPresent
+                      - approxCount
+                      - vulnerable
+                      - notes
+                      - photoKey
+                      - ipHash
+                      - createdAt
+                      - GSI2PK
+                      - GSI2SK
+                  StringEqualsIfExists:
+                    dynamodb:ReturnValues: NONE
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+                    dynamodb:Attributes: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - RATE#*
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - PK
+                      - SK
+                      - count
+                      - ttl
+                  StringEqualsIfExists:
+                    dynamodb:ReturnValues: NONE
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+                    dynamodb:Attributes: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:Query
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - COMM#*
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - PK
+                      - SK
+                      - total
+                      - priority
+                      - components
+                      - reasons
+                      - lowConfidence
+                      - algorithmVersion
+                      - calculatedAt
+                      - weather
+                  StringEquals:
+                    dynamodb:Select: SPECIFIC_ATTRIBUTES
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+                    dynamodb:Attributes: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:Query
+                Resource: !Sub "${PawWarmTable.Arn}/index/GSI1"
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - CITY#*
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - PK
+                      - SK
+                      - GSI1PK
+                      - GSI1SK
+                      - communityId
+                      - name
+                      - city
+                      - species
+                      - estimatedCount
+                      - publicLatitude
+                      - publicLongitude
+                  StringEquals:
+                    dynamodb:Select: SPECIFIC_ATTRIBUTES
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+                    dynamodb:Attributes: 'false'
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource: !Ref RateLimitSecretArn
+
+  ScheduledRefreshExecutionRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Run the scheduled weather and score refresh using only the shared DynamoDB table.
+        must:
+          - Do not grant S3 access or wildcard administrative permissions.
+          - Restrict DynamoDB access to this table and its indexes.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PawWarmScheduledRefreshRuntime
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${AWS::StackName}-scheduled-refresh:*"
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - COMM#*
+                      - WX#*
+                      - TASK#*
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - WX#*
+                      - TASK#*
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - COMM#*
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - PK
+                      - SK
+                      - communityId
+                      - scoreId
+                      - total
+                      - priority
+                      - components
+                      - reasons
+                      - lowConfidence
+                      - algorithmVersion
+                      - calculatedAt
+                      - ttl
+                      - weather
+                      - shelters
+                      - flags
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+                    dynamodb:Attributes: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - COMM#*
+                  ForAllValues:StringEquals:
+                    dynamodb:Attributes:
+                      - PK
+                      - SK
+                      - currentScore
+                      - priority
+                      - scoreAt
+                      - GSI1PK
+                      - GSI1SK
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+                    dynamodb:Attributes: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:Query
+                Resource: !GetAtt PawWarmTable.Arn
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - COMM#*
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:Query
+                Resource: !Sub "${PawWarmTable.Arn}/index/GSI1"
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - CITY#*
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+              - Effect: Allow
+                Action:
+                  - dynamodb:Query
+                Resource: !Sub "${PawWarmTable.Arn}/index/GSI2"
+                Condition:
+                  ForAllValues:StringLike:
+                    dynamodb:LeadingKeys:
+                      - PENDOBS#*
+                  'Null':
+                    dynamodb:LeadingKeys: 'false'
+
+  RefreshScheduleInvocationRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Allow EventBridge Scheduler to invoke only the scheduled-refresh Lambda.
+        must:
+          - Trust only EventBridge Scheduler.
+          - Grant invoke permission only for ScheduledRefreshFunction.
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/${AWS::StackName}-refresh-3h"
+      Policies:
+        - PolicyName: InvokePawWarmScheduledRefresh
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt ScheduledRefreshFunction.Arn
+
   AppApiFunction:
     Type: AWS::Serverless::Function
+
+    Properties:
+
+      CodeUri: ../backend/
+
+      Handler: src.handlers.app_api.handler
+      FunctionName: !Sub "${AWS::StackName}-app-api"
+      Role: !GetAtt AppApiExecutionRole.Arn
+
+      Environment:
+        Variables:
+
+          TABLE_NAME: !Ref PawWarmTable
+
+          PHOTO_BUCKET_NAME: !Ref PawWarmPhotosBucket
+
+      Events:
+
+        # Public health endpoint
+
+        HealthCheck:
+          Type: HttpApi
+
+          Properties:
+            ApiId: !Ref PawWarmApi
+
+            Path: /health
+
+            Method: GET
+
+            Auth:
+              Authorizer: NONE
+
+        # All remaining routes require Cognito authentication
+
+        ProtectedProxy:
+          Type: HttpApi
+
+          Properties:
+            ApiId: !Ref PawWarmApi
+
+            Path: /{proxy+}
+
+            Method: ANY
+
+            PayloadFormatVersion: "2.0"
+
+            Auth:
+              Authorizer: PawWarmJwtAuthorizer
+
+  PublicApiFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Serve only documented unauthenticated community, QR lookup, and report routes.
+        must:
+          - Never return exact community coordinates or maintainer data.
+          - Keep report rate-limit salt in Secrets Manager.
+          - Store only the secret ARN in the function environment.
     Properties:
       CodeUri: ../backend/
-      Handler: src.handlers.app_api.handler
+      Handler: src.handlers.public_api_adapter.handler
+      FunctionName: !Sub "${AWS::StackName}-public-api"
+      Role: !GetAtt PublicApiExecutionRole.Arn
       Environment:
         Variables:
           TABLE_NAME: !Ref PawWarmTable
-
+          RATE_LIMIT_SECRET_ARN: !Ref RateLimitSecretArn
       Events:
-        HealthCheck:
+        PublicCommunities:
           Type: HttpApi
           Properties:
             ApiId: !Ref PawWarmApi
-            Path: /health
+            Path: /public/communities
             Method: GET
+            PayloadFormatVersion: "2.0"
+            Auth:
+              Authorizer: NONE
+        PublicQrLookup:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PawWarmApi
+            Path: /public/qr/{token}
+            Method: GET
+            PayloadFormatVersion: "2.0"
+            Auth:
+              Authorizer: NONE
+        PublicQrReport:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PawWarmApi
+            Path: /public/qr/{token}/reports
+            Method: POST
+            PayloadFormatVersion: "2.0"
+            Auth:
+              Authorizer: NONE
+
+  ScheduledRefreshLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Retain scheduled-refresh Lambda logs for a bounded operational review window.
+        must:
+          - Keep log retention finite and aligned with other Lambda log groups.
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-scheduled-refresh"
+      RetentionInDays: 14
+
+  ScheduledRefreshFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Refresh forecast data and persist experimental community scores on the documented cadence.
+        must:
+          - Query only the configured cities.
+          - Do not invoke scheduled refresh more than once every three hours.
+          - Do not grant S3 permissions.
+    Properties:
+      CodeUri: ../backend/
+      Handler: src.handlers.scheduled_refresh.handler
+      FunctionName: !Sub "${AWS::StackName}-scheduled-refresh"
+      Role: !GetAtt ScheduledRefreshExecutionRole.Arn
+      Timeout: 900
+      MemorySize: 512
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref PawWarmTable
+          REFRESH_CITIES: !Join [",", !Ref RefreshCities]
+      Events:
+        ThreeHourlyRefresh:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(3 hours)
+            ScheduleExpressionTimezone: UTC
+            Name: !Sub "${AWS::StackName}-refresh-3h"
+            FlexibleTimeWindow:
+              Mode: 'OFF'
+            RoleArn: !GetAtt RefreshScheduleInvocationRole.Arn
+            Enabled: true
+
+  # =====================================================
+  # 6. CLOUDWATCH ACCESS LOGS
+  # =====================================================
+
+  PawWarmApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+
+    Properties:
+      LogGroupName: !Sub "/aws/apigateway/${AWS::StackName}"
+      RetentionInDays: 14
+
+# =======================================================
+# 7. OUTPUTS
+# =======================================================
 
 Outputs:
 
   PawWarmApiUrl:
-    Description: PAWWARM API endpoint
-    Value: !Sub "https://${PawWarmApi}.execute-api.${AWS::Region}.amazonaws.com/prod"
+    Description: PAWWARM API URL
+
+    Value: !Sub
+      - "https://${ApiId}.execute-api.${AWS::Region}.amazonaws.com/prod"
+      - ApiId: !Ref PawWarmApi
 
   PawWarmTableName:
-    Description: PAWWARM DynamoDB table
+    Description: DynamoDB table
+
     Value: !Ref PawWarmTable
+
+  PawWarmPhotoBucket:
+    Description: Private S3 photo bucket
+
+    Value: !Ref PawWarmPhotosBucket
+
+  PawWarmUserPoolId:
+    Description: Cognito User Pool ID
+
+    Value: !Ref PawWarmUserPool
+
+  PawWarmUserPoolClientId:
+    Description: Cognito application client ID
+
+    Value: !Ref PawWarmUserPoolClient
+
+  PawWarmRegion:
+    Description: AWS region hosting the PAWWARM staging stack
+
+    Value: !Ref AWS::Region
+
+  PawWarmEvidencePrefix:
+    Description: S3 prefix reserved for private task evidence uploads
+
+    Value: evidence/
