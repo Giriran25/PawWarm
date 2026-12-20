@@ -374,7 +374,6 @@ Resources:
                       - TASK#*
                   ForAllValues:StringEquals:
                     dynamodb:Attributes:
-                      # Table and all GSI key attributes
                       - PK
                       - SK
                       - GSI1PK
@@ -383,7 +382,6 @@ Resources:
                       - GSI2SK
                       - GSI3PK
                       - GSI3SK
-                      # Task lifecycle attributes
                       - status
                       - expiresAt
                       - claimedBy
@@ -1028,6 +1026,19 @@ Resources:
             Method: GET
             Auth:
               Authorizer: NONE
+
+        # Browser CORS preflight requests do not carry a JWT.
+        OptionsProxy:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref PawWarmApi
+            Path: /{proxy+}
+            Method: OPTIONS
+            PayloadFormatVersion: "2.0"
+            Auth:
+              Authorizer: NONE
+
+        # All normal application routes remain Cognito JWT protected.
         ProtectedProxy:
           Type: HttpApi
           Properties:
@@ -1066,6 +1077,7 @@ Resources:
             PayloadFormatVersion: "2.0"
             Auth:
               Authorizer: NONE
+
         PublicQrLookup:
           Type: HttpApi
           Properties:
@@ -1075,6 +1087,7 @@ Resources:
             PayloadFormatVersion: "2.0"
             Auth:
               Authorizer: NONE
+
         PublicQrReport:
           Type: HttpApi
           Properties:

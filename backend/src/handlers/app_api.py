@@ -897,7 +897,12 @@ def handler(event, context):
 
     method = get_method(event)
     path = get_path(event).rstrip("/") or "/"
-
+    if method == "OPTIONS":
+        return {
+            "statusCode": 204,
+            "headers": {},
+            "body": ""
+        }
     try:
 
         # Public health endpoint.
