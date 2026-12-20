@@ -1090,7 +1090,18 @@ def handler(event, context):
                 match.group(2),
                 user_id
             )
+        request_context = event.get("requestContext") or {}
+        http_context = request_context.get("http") or {}
 
+        logger.warning(
+            "UNMATCHED API REQUEST: method=%s rawPath=%s normalizedPath=%s stage=%s httpPath=%s routeKey=%s",
+            method,
+            event.get("rawPath"),
+            path,
+            request_context.get("stage"),
+            http_context.get("path"),
+            event.get("routeKey")
+        )
         return response(
             404,
             error={
