@@ -107,7 +107,7 @@ Resources:
       AccessLogSettings:
         DestinationArn: !GetAtt PawWarmApiAccessLogGroup.Arn
         Format: >-
-          {"requestId":"$context.requestId","requestTime":"$context.requestTime","method":"$context.http.method","routeKey":"$context.routeKey","status":"$context.status","responseLength":"$context.responseLength"}
+          {"requestId":"$context.requestId","requestTime":"$context.requestTime","method":"$context.httpMethod","routeKey":"$context.routeKey","status":"$context.status","responseLength":"$context.responseLength"}
       DefinitionBody:
         openapi: '3.0.1'
         info:
