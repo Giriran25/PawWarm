@@ -825,7 +825,13 @@ def review_observation(observation, table=None):
     except ClientError as error:
         code = error.response.get("Error", {}).get("Code")
         if code in {"ConditionalCheckFailedException", "TransactionCanceledException"}:
-            current = table.get_item(Key=key).get("Item")
+            current = table.get_item(
+                Key=key,
+                ProjectionExpression="PK, SK, #trust",
+                ExpressionAttributeNames={
+                    "#trust": "trust"
+                }
+            ).get("Item")
             if not current or current.get("trust") != "PENDING":
                 raise ObservationConflict("Observation has already been reviewed") from error
         raise

@@ -60,7 +60,8 @@ def _get_task(task_id, table):
         Key={
             "PK": f"TASK#{task_id}",
             "SK": "META"
-        }
+        },
+        ConsistentRead=True
     )
 
     return from_dynamodb(result.get("Item"))
@@ -340,7 +341,7 @@ def claim_task(
 
     try:
 
-        result = table.update_item(
+        table.update_item(
 
             Key={
                 "PK": f"TASK#{task_id}",
@@ -377,10 +378,8 @@ def claim_task(
                 ":one": 1
             },
 
-            ReturnValues="ALL_NEW"
+            ReturnValues="NONE"
         )
-
-        return from_dynamodb(result["Attributes"])
 
     except ClientError as error:
 
@@ -389,6 +388,10 @@ def claim_task(
             task_id,
             table
         )
+
+    # ReturnValues="NONE" returns no item, so read the updated task back
+    # with a strongly consistent read and return the complete task.
+    return get_task(task_id, table)
 
 
 # --------------------------------------------------
@@ -407,7 +410,7 @@ def start_task(
 
     try:
 
-        result = table.update_item(
+        table.update_item(
 
             Key={
                 "PK": f"TASK#{task_id}",
@@ -441,10 +444,8 @@ def start_task(
                 ":one": 1
             },
 
-            ReturnValues="ALL_NEW"
+            ReturnValues="NONE"
         )
-
-        return from_dynamodb(result["Attributes"])
 
     except ClientError as error:
 
@@ -453,6 +454,10 @@ def start_task(
             task_id,
             table
         )
+
+    # ReturnValues="NONE" returns no item, so read the updated task back
+    # with a strongly consistent read and return the complete task.
+    return get_task(task_id, table)
 
 
 # --------------------------------------------------
@@ -474,7 +479,7 @@ def complete_task(
 
     try:
 
-        result = table.update_item(
+        table.update_item(
 
             Key={
                 "PK": f"TASK#{task_id}",
@@ -510,10 +515,8 @@ def complete_task(
                 ":one": 1
             },
 
-            ReturnValues="ALL_NEW"
+            ReturnValues="NONE"
         )
-
-        return from_dynamodb(result["Attributes"])
 
     except ClientError as error:
 
@@ -522,6 +525,10 @@ def complete_task(
             task_id,
             table
         )
+
+    # ReturnValues="NONE" returns no item, so read the updated task back
+    # with a strongly consistent read and return the complete task.
+    return get_task(task_id, table)
 
 
 # --------------------------------------------------
@@ -552,7 +559,7 @@ def confirm_task(
 
     try:
 
-        result = table.update_item(
+        table.update_item(
 
             Key={
                 "PK": f"TASK#{task_id}",
@@ -586,10 +593,8 @@ def confirm_task(
                 ":one": 1
             },
 
-            ReturnValues="ALL_NEW"
+            ReturnValues="NONE"
         )
-
-        return from_dynamodb(result["Attributes"])
 
     except ClientError as error:
 
@@ -598,6 +603,10 @@ def confirm_task(
             task_id,
             table
         )
+
+    # ReturnValues="NONE" returns no item, so read the updated task back
+    # with a strongly consistent read and return the complete task.
+    return get_task(task_id, table)
 
 
 # --------------------------------------------------
@@ -621,7 +630,7 @@ def release_task(
 
     try:
 
-        result = table.update_item(
+        table.update_item(
 
             Key={
                 "PK": f"TASK#{task_id}",
@@ -658,10 +667,8 @@ def release_task(
                 ":one": 1
             },
 
-            ReturnValues="ALL_NEW"
+            ReturnValues="NONE"
         )
-
-        return from_dynamodb(result["Attributes"])
 
     except ClientError as error:
 
@@ -670,3 +677,7 @@ def release_task(
             task_id,
             table
         )
+
+    # ReturnValues="NONE" returns no item, so read the updated task back
+    # with a strongly consistent read and return the complete task.
+    return get_task(task_id, table)

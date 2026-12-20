@@ -1087,3 +1087,330 @@ def test_observation_review_updates_shelter_atomically(dynamodb_table):
 
     with pytest.raises(db.ObservationConflict):
         db.review_observation(updated, table=dynamodb_table)
+
+# --------------------------------------------------------------------------
+# Task updates: ReturnValues="NONE" plus a strongly consistent read-back
+# --------------------------------------------------------------------------
+
+TASK_VOLUNTEER = "volunteer-001"
+TASK_MAINTAINER = "maintainer-001"
+TASK_EVIDENCE = ["evidence/test.jpg"]
+
+
+class RecordingTable:
+    """Delegate to the real (moto) table and record every DynamoDB call."""
+
+    def __init__(self, table):
+        self._table = table
+        self.calls = []
+
+    def update_item(self, **kwargs):
+        self.calls.append(("update_item", kwargs))
+        return self._table.update_item(**kwargs)
+
+    def get_item(self, **kwargs):
+        self.calls.append(("get_item", kwargs))
+        return self._table.get_item(**kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._table, name)
+
+
+class FailingUpdateTable(RecordingTable):
+    """Table whose update_item always fails with the given error code."""
+
+    def __init__(self, table, code):
+        super().__init__(table)
+        self._code = code
+
+    def update_item(self, **kwargs):
+        self.calls.append(("update_item", kwargs))
+        raise ClientError(
+            {"Error": {"Code": self._code, "Message": "simulated failure"}},
+            "UpdateItem"
+        )
+
+
+def _task_at(table, status):
+    """Create a task and advance it, using the real table, to `status`."""
+    community = create_test_community(table)
+    task = tasks.create_task(
+        community["communityId"],
+        "Inspect shelter",
+        table=table
+    )
+
+    if status == "OPEN":
+        return task
+
+    tasks.claim_task(task["taskId"], TASK_VOLUNTEER, table=table)
+    if status == "CLAIMED":
+        return task
+
+    tasks.start_task(task["taskId"], TASK_VOLUNTEER, table=table)
+    if status == "IN_PROGRESS":
+        return task
+
+    tasks.complete_task(
+        task["taskId"],
+        TASK_VOLUNTEER,
+        evidence_keys=TASK_EVIDENCE,
+        table=table
+    )
+    return task
+
+
+def _task_key(task_id):
+    return {"PK": f"TASK#{task_id}", "SK": "META"}
+
+
+def _expire_task(table, task_id):
+    past = (
+        datetime.now(timezone.utc) - timedelta(hours=1)
+    ).isoformat()
+    table.update_item(
+        Key=_task_key(task_id),
+        UpdateExpression="SET expiresAt = :expiry",
+        ExpressionAttributeValues={":expiry": past}
+    )
+
+
+# operation -> (status before, how to run it, status after, ConditionExpression)
+TASK_OPERATIONS = {
+    "claim": (
+        "OPEN",
+        lambda task_id, table: tasks.claim_task(
+            task_id, TASK_VOLUNTEER, table=table
+        ),
+        "CLAIMED",
+        "#status = :open AND expiresAt > :now",
+    ),
+    "start": (
+        "CLAIMED",
+        lambda task_id, table: tasks.start_task(
+            task_id, TASK_VOLUNTEER, table=table
+        ),
+        "IN_PROGRESS",
+        "#status = :claimed AND claimedBy = :volunteer "
+        "AND expiresAt > :now",
+    ),
+    "complete": (
+        "IN_PROGRESS",
+        lambda task_id, table: tasks.complete_task(
+            task_id,
+            TASK_VOLUNTEER,
+            evidence_keys=TASK_EVIDENCE,
+            table=table
+        ),
+        "AWAITING_CONFIRMATION",
+        "#status = :in_progress AND claimedBy = :volunteer "
+        "AND expiresAt > :now",
+    ),
+    "confirm": (
+        "AWAITING_CONFIRMATION",
+        lambda task_id, table: tasks.confirm_task(
+            task_id, TASK_MAINTAINER, table=table
+        ),
+        "COMPLETED",
+        "#status = :awaiting AND expiresAt > :now",
+    ),
+    "release": (
+        "CLAIMED",
+        lambda task_id, table: tasks.release_task(
+            task_id, TASK_VOLUNTEER, table=table
+        ),
+        "OPEN",
+        "#status IN (:claimed, :in_progress) "
+        "AND claimedBy = :volunteer AND expiresAt > :now",
+    ),
+}
+
+
+def test_get_task_uses_strongly_consistent_read(dynamodb_table):
+    task = _task_at(dynamodb_table, "OPEN")
+    spy = RecordingTable(dynamodb_table)
+
+    tasks.get_task(task["taskId"], spy)
+
+    assert spy.calls == [(
+        "get_item",
+        {"Key": _task_key(task["taskId"]), "ConsistentRead": True}
+    )]
+
+
+@pytest.mark.parametrize("operation", list(TASK_OPERATIONS))
+def test_task_operation_requests_no_return_values_and_reads_back_consistently(
+    dynamodb_table,
+    operation
+):
+    status_before, run, status_after, condition = TASK_OPERATIONS[operation]
+    task = _task_at(dynamodb_table, status_before)
+    before = tasks.get_task(task["taskId"], dynamodb_table)
+    spy = RecordingTable(dynamodb_table)
+
+    result = run(task["taskId"], spy)
+
+    # Exactly one conditional update, asking DynamoDB for nothing back.
+    updates = [kw for name, kw in spy.calls if name == "update_item"]
+    assert len(updates) == 1
+    assert updates[0]["ReturnValues"] == "NONE"
+    assert updates[0]["ConditionExpression"] == condition
+
+    # The last call is a strongly consistent read of the task, and every
+    # read of the task item is strongly consistent.
+    last_name, last_kwargs = spy.calls[-1]
+    assert last_name == "get_item"
+    assert last_kwargs["Key"] == _task_key(task["taskId"])
+    assert last_kwargs["ConsistentRead"] is True
+    task_reads = [
+        kw for name, kw in spy.calls
+        if name == "get_item" and kw["Key"] == _task_key(task["taskId"])
+    ]
+    assert task_reads
+    assert all(kw.get("ConsistentRead") is True for kw in task_reads)
+
+    # The caller still receives the complete stored task, not an empty
+    # DynamoDB update response.
+    stored = tasks.get_task(task["taskId"], dynamodb_table)
+    assert result == stored
+    assert result["status"] == status_after
+    assert result["version"] == before["version"] + 1
+    for field in (
+        "taskId", "communityId", "city", "title", "createdAt", "expiresAt"
+    ):
+        assert result[field] == before[field]
+
+
+def test_claim_returns_owner_and_task_index_fields(dynamodb_table):
+    task = _task_at(dynamodb_table, "OPEN")
+
+    claimed = tasks.claim_task(
+        task["taskId"], TASK_VOLUNTEER, table=dynamodb_table
+    )
+
+    assert claimed["claimedBy"] == TASK_VOLUNTEER
+    assert claimed["GSI3PK"] == f"VOLUNTEER#{TASK_VOLUNTEER}"
+    assert "GSI2PK" not in claimed
+    assert "GSI2SK" not in claimed
+
+
+def test_complete_returns_saved_evidence_keys(dynamodb_table):
+    task = _task_at(dynamodb_table, "IN_PROGRESS")
+
+    completed = tasks.complete_task(
+        task["taskId"],
+        TASK_VOLUNTEER,
+        evidence_keys=TASK_EVIDENCE,
+        table=dynamodb_table
+    )
+
+    assert completed["evidenceKeys"] == TASK_EVIDENCE
+    assert completed["claimedBy"] == TASK_VOLUNTEER
+
+
+def test_only_one_volunteer_wins_a_claim(dynamodb_table):
+    task = _task_at(dynamodb_table, "OPEN")
+    spy = RecordingTable(dynamodb_table)
+
+    winner = tasks.claim_task(task["taskId"], "volunteer-001", table=spy)
+
+    with pytest.raises(tasks.TaskConflict):
+        tasks.claim_task(task["taskId"], "volunteer-002", table=spy)
+
+    stored = tasks.get_task(task["taskId"], dynamodb_table)
+    assert stored["claimedBy"] == "volunteer-001"
+    assert stored["version"] == winner["version"]
+    assert stored["GSI3PK"] == "VOLUNTEER#volunteer-001"
+
+    # No read-then-write: the first call is the conditional update itself,
+    # and both attempts were conditional writes returning nothing.
+    assert spy.calls[0][0] == "update_item"
+    updates = [kw for name, kw in spy.calls if name == "update_item"]
+    assert len(updates) == 2
+    assert all(u["ReturnValues"] == "NONE" for u in updates)
+    assert all("ConditionExpression" in u for u in updates)
+
+
+@pytest.mark.parametrize(
+    "operation, status",
+    [("start", "CLAIMED"), ("complete", "IN_PROGRESS"), ("release", "CLAIMED")]
+)
+def test_other_volunteer_cannot_change_someone_elses_task(
+    dynamodb_table,
+    operation,
+    status
+):
+    task = _task_at(dynamodb_table, status)
+    before = tasks.get_task(task["taskId"], dynamodb_table)
+    action = {
+        "start": tasks.start_task,
+        "complete": tasks.complete_task,
+        "release": tasks.release_task,
+    }[operation]
+    extra = {"evidence_keys": TASK_EVIDENCE} if operation == "complete" else {}
+
+    with pytest.raises(tasks.TaskConflict):
+        action(task["taskId"], "volunteer-002", table=dynamodb_table, **extra)
+
+    assert tasks.get_task(task["taskId"], dynamodb_table) == before
+
+
+def test_confirm_requires_maintainer_and_returns_full_task(dynamodb_table):
+    task = _task_at(dynamodb_table, "AWAITING_CONFIRMATION")
+    spy = RecordingTable(dynamodb_table)
+
+    with pytest.raises(tasks.TaskPermissionError):
+        tasks.confirm_task(task["taskId"], "wrong-maintainer", table=spy)
+
+    assert not [name for name, _ in spy.calls if name == "update_item"]
+
+    confirmed = tasks.confirm_task(
+        task["taskId"], TASK_MAINTAINER, table=spy
+    )
+
+    assert confirmed["status"] == "COMPLETED"
+    assert confirmed["confirmedBy"] == TASK_MAINTAINER
+    assert confirmed["claimedBy"] == TASK_VOLUNTEER
+    assert confirmed["evidenceKeys"] == TASK_EVIDENCE
+    assert confirmed["GSI3PK"] == f"VOLUNTEER#{TASK_VOLUNTEER}"
+
+
+@pytest.mark.parametrize("operation", list(TASK_OPERATIONS))
+def test_expired_task_is_rejected_by_every_operation(
+    dynamodb_table,
+    operation
+):
+    status_before, run, _, _ = TASK_OPERATIONS[operation]
+    task = _task_at(dynamodb_table, status_before)
+    _expire_task(dynamodb_table, task["taskId"])
+    before = tasks.get_task(task["taskId"], dynamodb_table)
+
+    with pytest.raises(tasks.TaskExpired):
+        run(task["taskId"], dynamodb_table)
+
+    assert tasks.get_task(task["taskId"], dynamodb_table) == before
+
+
+def test_missing_task_still_raises_not_found(dynamodb_table):
+    with pytest.raises(tasks.TaskNotFound):
+        tasks.claim_task(
+            "does-not-exist", TASK_VOLUNTEER, table=dynamodb_table
+        )
+
+
+def test_non_conditional_update_errors_are_not_masked(dynamodb_table):
+    task = _task_at(dynamodb_table, "OPEN")
+    failing = FailingUpdateTable(
+        dynamodb_table, "ProvisionedThroughputExceededException"
+    )
+
+    with pytest.raises(ClientError) as error:
+        tasks.claim_task(task["taskId"], TASK_VOLUNTEER, table=failing)
+
+    assert (
+        error.value.response["Error"]["Code"]
+        == "ProvisionedThroughputExceededException"
+    )
+    # No read-back was attempted and nothing changed.
+    assert [name for name, _ in failing.calls] == ["update_item"]
+    assert tasks.get_task(task["taskId"], dynamodb_table)["status"] == "OPEN"

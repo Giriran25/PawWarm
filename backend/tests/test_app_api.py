@@ -1,3 +1,4 @@
+
 import json
 from pathlib import Path
 
@@ -359,9 +360,14 @@ def test_qr_update_iam_permission_is_limited_to_qr_records():
     assert len(qr_updates) == 1
     qr_update = qr_updates[0]
     assert qr_update["Resource"] == "PawWarmTable.Arn"
-    assert qr_update["Condition"]["ForAllValues:StringEquals"][
+
+    # Application attributes touched by deactivate_qr_token() plus every table/GSI key attribute.
+    assert set(qr_update["Condition"]["ForAllValues:StringEquals"][
         "dynamodb:Attributes"
-    ] == ["PK", "SK", "communityId", "active"]
+    ]) == {
+        "PK", "SK", "GSI1PK", "GSI1SK", "GSI2PK", "GSI2SK", "GSI3PK", "GSI3SK",
+        "communityId", "active",
+    }
     assert qr_update["Condition"]["Null"]["dynamodb:LeadingKeys"] == "false"
     assert qr_update["Condition"]["Null"]["dynamodb:Attributes"] == "false"
     assert qr_update["Condition"]["StringEqualsIfExists"][
