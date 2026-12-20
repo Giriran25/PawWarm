@@ -1127,7 +1127,7 @@ Resources:
             FlexibleTimeWindow:
               Mode: 'OFF'
             RoleArn: !GetAtt RefreshScheduleInvocationRole.Arn
-            Enabled: true
+            State: ENABLED
 
   # =====================================================
   # 6. CLOUDWATCH ACCESS LOGS
